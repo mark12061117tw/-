@@ -1,0 +1,715 @@
+#include <iostream>
+#include <vector>
+#include <string>
+#include <map>
+#include <set>
+#include <sstream>
+#include <iomanip>
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+
+using namespace std;
+
+// ---------------- 列舉與基礎工具 ----------------
+enum class InterestCategory {
+    ArtCulture = 1, FoodNightmarket, CultureCreative,
+    NatureScenery, ShoppingLeisure, ActiveOutdoor, RelaxHealing
+};
+
+enum class PaceMode { Relaxed = 1, Normal = 2, Compact = 3 };
+enum class RoutePreference { Fastest = 1, FewerTransfers = 2, LessWalking = 3 };
+
+string trim(const string& s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == string::npos) return "";
+    return s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
+}
+
+bool isAllDigits(const string& s) {
+    return !s.empty() && all_of(s.begin(), s.end(), [](unsigned char c) { return isdigit(c) != 0; });
+}
+
+bool tryParseInt(const string& s, int& outVal) {
+    string t = trim(s);
+    if (t.empty()) return false;
+    try {
+        size_t idx = 0;
+        int val = stoi(t, &idx);
+        if (idx != t.size()) return false;
+        outVal = val;
+        return true;
+    } catch (...) { return false; }
+}
+
+//大小寫判斷
+string toUpper(string s) {
+    transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(toupper(c)); });
+    return s;
+}
+
+string toLower(string s) {
+    transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(tolower(c)); });
+    return s;
+}
+
+string formatMinutes(int mins) {
+    ostringstream oss;
+    oss << setw(2) << setfill('0') << ((mins / 60) % 24) << ":"
+        << setw(2) << setfill('0') << (mins % 60);
+    return oss.str();
+}
+
+string formatDuration(int mins) {
+    int h = mins / 60, m = mins % 60;
+    if (h > 0 && m > 0) return to_string(h) + " 小時 " + to_string(m) + " 分鐘";
+    return (h > 0) ? (to_string(h) + " 小時") : (to_string(m) + " 分鐘");
+}
+
+string dayName(int d) {
+    static const char* names[] = {"週日", "週一", "週二", "週三", "週四", "週五", "週六"};
+    return (d >= 0 && d <= 6) ? names[d] : "未知";
+}
+
+// ---------------- 核心資料結構 (Structs) ----------------
+struct TimeWindow {
+    int startMin = -1; // -1 代表當日公休 (closed)
+    int endMin = -1;
+
+    bool isClosed() const { return startMin < 0 || endMin <= startMin; }
+    int duration() const { return isClosed() ? 0 : (endMin - startMin); }
+    string toString() const {
+        if (isClosed()) return "公休";
+        string endStr = (endMin >= 1440) ? ("次日" + formatMinutes(endMin)) : formatMinutes(endMin);
+        return formatMinutes(startMin) + "-" + endStr;
+    }
+
+    static int parseHHMM(const string& hhmm) {
+        size_t pos = hhmm.find(':');
+        int h = -1, m = -1;
+        if (pos == string::npos || !tryParseInt(hhmm.substr(0, pos), h) || !tryParseInt(hhmm.substr(pos + 1), m)) return -1;
+        return (h >= 0 && h <= 29 && m >= 0 && m < 60) ? (h * 60 + m) : -1;
+    }
+
+    static TimeWindow fromStr(const string& str) {
+        string t = toLower(trim(str));
+        if (t == "closed" || t.empty()) return {-1, -1};
+        size_t dash = t.find('-');
+        if (dash == string::npos) return {-1, -1};
+        int s = parseHHMM(t.substr(0, dash));
+        int e = parseHHMM(t.substr(dash + 1));
+        if (s < 0 || e < 0) return {-1, -1};
+        if (e <= s) e += 1440; // 處理跨午夜營業（如 17:00-01:00）
+        return {s, e};
+    }
+
+    static bool parseRange(const string& rangeStr, TimeWindow& out) {
+        TimeWindow w = fromStr(rangeStr);
+        if (w.isClosed()) return false;
+        out = w;
+        return true;
+    }
+};
+
+struct InterestInput {
+    bool hasAnySelected = false;
+    map<InterestCategory, pair<bool, int>> items;
+
+    InterestInput() {
+        for (int i = 1; i <= 7; ++i) items[static_cast<InterestCategory>(i)] = {false, 2};
+    }
+
+    int getWeight(InterestCategory cat) const {
+        if (!hasAnySelected) return 2;
+        const auto& cfg = items.at(cat);
+        return cfg.first ? cfg.second : 0;
+    }
+
+    static string getCategoryName(InterestCategory cat) {
+        static const map<InterestCategory, string> labels = {
+            {InterestCategory::ArtCulture, "藝文展覽與建築美學"},
+            {InterestCategory::FoodNightmarket, "在地美食與夜市小吃"},
+            {InterestCategory::CultureCreative, "文創聚落與手作體驗"},
+            {InterestCategory::NatureScenery, "山林自然與海景夕陽"},
+            {InterestCategory::ShoppingLeisure, "百貨購物與商圈逛街"},
+            {InterestCategory::ActiveOutdoor, "單車騎行與動態體驗"},
+            {InterestCategory::RelaxHealing, "慢活放空與溫泉療癒"}
+        };
+        return labels.at(cat);
+    }
+};
+
+struct CommonPlace {
+    int id;
+    string name;
+    string area;
+};
+
+struct Spot {
+    string id;                // 試算表 ID (如 ATT001)
+    string name;              // 景點名稱
+    vector<InterestCategory> categories;
+    TimeWindow dailyHours[7]; // 0=週日, 1=週一 ... 6=週六
+    int baseStayMinutes;      // stay_minutes
+    int ticketPrice;          // ticket_price
+    double rating;            // rating
+
+    static Spot fromTableRow(const string& id, const string& name, const string& catMask,
+                             const string& mon, const string& tue, const string& wed,
+                             const string& thu, const string& fri, const string& sat,
+                             const string& sun, int stay, int price, double rate) {
+        Spot s;
+        s.id = id;
+        s.name = name;
+        for (int i = 0; i < 7 && i * 2 < (int)catMask.size(); ++i) {
+            if (catMask[i * 2] == '1') s.categories.push_back(static_cast<InterestCategory>(i + 1));
+        }
+        s.dailyHours[0] = TimeWindow::fromStr(sun);
+        s.dailyHours[1] = TimeWindow::fromStr(mon);
+        s.dailyHours[2] = TimeWindow::fromStr(tue);
+        s.dailyHours[3] = TimeWindow::fromStr(wed);
+        s.dailyHours[4] = TimeWindow::fromStr(thu);
+        s.dailyHours[5] = TimeWindow::fromStr(fri);
+        s.dailyHours[6] = TimeWindow::fromStr(sat);
+        s.baseStayMinutes = stay;
+        s.ticketPrice = price;
+        s.rating = rate;
+        return s;
+    }
+
+    int adjustedStay(PaceMode pace) const {
+        double mult = (pace == PaceMode::Relaxed) ? 1.25 : (pace == PaceMode::Compact ? 0.75 : 1.0);
+        return max(15, static_cast<int>(round(baseStayMinutes * mult)));
+    }
+
+    double calcScore(const string& pMbti, const string& sMbti, const InterestInput& interests) const {
+        static const map<string, set<InterestCategory>> mbtiAffinity = {
+            {"INTJ", {InterestCategory::ArtCulture, InterestCategory::RelaxHealing}},
+            {"INTP", {InterestCategory::ArtCulture, InterestCategory::NatureScenery}},
+            {"ENTJ", {InterestCategory::ShoppingLeisure, InterestCategory::FoodNightmarket}},
+            {"ENTP", {InterestCategory::CultureCreative, InterestCategory::FoodNightmarket}},
+            {"INFJ", {InterestCategory::ArtCulture, InterestCategory::RelaxHealing}},
+            {"INFP", {InterestCategory::NatureScenery, InterestCategory::RelaxHealing}},
+            {"ENFJ", {InterestCategory::CultureCreative, InterestCategory::FoodNightmarket}},
+            {"ENFP", {InterestCategory::CultureCreative, InterestCategory::ActiveOutdoor}},
+            {"ISTJ", {InterestCategory::ArtCulture, InterestCategory::FoodNightmarket}},
+            {"ISFJ", {InterestCategory::RelaxHealing, InterestCategory::FoodNightmarket}},
+            {"ESTJ", {InterestCategory::NatureScenery, InterestCategory::ShoppingLeisure}},
+            {"ESFJ", {InterestCategory::FoodNightmarket, InterestCategory::ShoppingLeisure}},
+            {"ISTP", {InterestCategory::ActiveOutdoor, InterestCategory::NatureScenery}},
+            {"ISFP", {InterestCategory::NatureScenery, InterestCategory::CultureCreative}},
+            {"ESTP", {InterestCategory::ActiveOutdoor, InterestCategory::ShoppingLeisure}},
+            {"ESFP", {InterestCategory::FoodNightmarket, InterestCategory::ActiveOutdoor}}
+        };
+
+        double score = rating * 10.0;
+        for (auto cat : categories) {
+            score += interests.getWeight(cat) * 12.0;
+            if (mbtiAffinity.count(pMbti) && mbtiAffinity.at(pMbti).count(cat)) score += 12.0;
+            if (!sMbti.empty() && mbtiAffinity.count(sMbti) && mbtiAffinity.at(sMbti).count(cat)) score += 7.0;
+        }
+        return score;
+    }
+
+    string checkConflict(int dayOfWeek, const TimeWindow& avail, PaceMode pace) const {
+        const TimeWindow& today = dailyHours[dayOfWeek];
+        if (today.isClosed()) return "當天公休（" + dayName(dayOfWeek) + "）";
+        if (avail.endMin <= today.startMin || avail.startMin >= today.endMin)
+            return "營業時間不重疊（" + dayName(dayOfWeek) + "營業 " + today.toString() + "）";
+        int stay = adjustedStay(pace);
+        if (stay > avail.duration())
+            return "調整後停留（" + to_string(stay) + "分）超過全日可用時間";
+        return "";
+    }
+};
+
+struct PlannerState {
+    string primaryMbti, secondaryMbti;
+    string originName, destinationName;
+    string tripDate = "2026-11-22";
+    int dayOfWeek = 0;
+    bool isWeekend = true;
+    TimeWindow available{540, 1260}; // 09:00 - 21:00
+
+    InterestInput interests;
+    bool hasBudgetLimit = false;
+    int budgetTwd = 0;
+    bool allowMrt = true, allowBus = true, allowTrain = true, allowYouBike = true;
+
+    PaceMode pace = PaceMode::Normal;
+    RoutePreference routePref = RoutePreference::Fastest;
+    bool enableMeals = true;
+    TimeWindow lunch{690, 810}, dinner{1050, 1170};
+
+    int currentRound = 1, roundAddedCount = 0;
+    vector<string> mustGoIds, optionalIds, deletedIds;
+
+    string paceText() const {
+        if (pace == PaceMode::Relaxed) return "悠閒（停留 x1.25）";
+        if (pace == PaceMode::Compact) return "緊湊（停留 x0.75）";
+        return "普通（停留 x1.0）";
+    }
+
+    string routeText() const {
+        if (routePref == RoutePreference::FewerTransfers) return "較少轉乘";
+        if (routePref == RoutePreference::LessWalking) return "較少步行";
+        return "最快";
+    }
+
+    void refreshOptional(const vector<Spot>& spots) {
+        set<string> excluded(mustGoIds.begin(), mustGoIds.end());
+        excluded.insert(deletedIds.begin(), deletedIds.end());
+        vector<pair<double, string>> scored;
+        for (const auto& s : spots) {
+            if (!excluded.count(s.id))
+                scored.push_back({s.calcScore(primaryMbti, secondaryMbti, interests), s.id});
+        }
+        sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+            return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+        });
+        optionalIds.clear();
+        for (const auto& item : scored) optionalIds.push_back(item.second);
+    }
+
+    void revalidateMustGo(const vector<Spot>& spots) {
+        vector<string> valid;
+        for (const string& id : mustGoIds) {
+            auto it = find_if(spots.begin(), spots.end(), [&](const Spot& s) { return s.id == id; });
+            if (it == spots.end()) continue;
+            string reason = it->checkConflict(dayOfWeek, available, pace);
+            if (!reason.empty()) {
+                cout << "[自動剔除] 「" << it->name << "」因新條件衝突已移出（" << reason << "）。\n";
+            } else {
+                valid.push_back(id);
+            }
+        }
+        mustGoIds = valid;
+    }
+};
+
+// ---------------- 試算表資料庫 () ----------------
+vector<CommonPlace> getCommonPlaces() {
+    return {
+        {1, "臺中車站", "中區"}, {2, "高鐵臺中站", "烏日區"},
+        {3, "市政府站（臺中市政府）", "西屯區"}, {4, "逢甲商圈", "西屯區"},
+        {5, "一中商圈", "北區"}, {6, "勤美草悟道", "西區"}
+    };
+}
+
+vector<Spot> getDefaultSpots() {
+    return {
+        Spot::fromTableRow("ATT001", "國立自然科學博物館", "1|0|0|0|0|0|0", "closed", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", 180, 120, 4.8),
+        Spot::fromTableRow("ATT002", "國立臺灣美術館", "1|0|0|0|0|0|1", "closed", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-18:00", "09:00-18:00", 120, 0, 4.6),
+        Spot::fromTableRow("ATT003", "臺中國家歌劇院", "1|0|1|0|0|0|1", "closed", "11:30-21:00", "11:30-21:00", "11:30-21:00", "11:30-22:00", "11:30-22:00", "11:30-21:00", 90, 0, 4.7),
+        Spot::fromTableRow("ATT004", "審計新村", "0|1|1|0|1|0|1", "11:00-19:00", "11:00-19:00", "11:00-19:00", "11:00-19:00", "11:00-19:00", "11:00-19:00", "11:00-19:00", 90, 0, 4.4),
+        Spot::fromTableRow("ATT005", "勤美誠品綠園道與市民廣場", "1|1|1|0|1|0|1", "11:00-21:30", "11:00-21:30", "11:00-21:30", "11:00-21:30", "11:00-22:00", "10:30-22:00", "10:30-21:30", 120, 0, 4.5),
+        Spot::fromTableRow("ATT006", "秋紅谷景觀生態公園", "0|0|0|1|0|1|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 60, 0, 4.3),
+        Spot::fromTableRow("ATT008", "逢甲夜市", "0|1|0|0|1|0|0", "16:00-24:00", "16:00-24:00", "16:00-24:00", "16:00-24:00", "16:00-24:00", "16:00-24:00", "16:00-24:00", 120, 0, 4.5),
+        Spot::fromTableRow("ATT009", "宮原眼科", "1|1|1|0|1|0|0", "10:00-21:00", "10:00-21:00", "10:00-21:00", "10:00-21:00", "10:00-21:00", "10:00-21:00", "10:00-21:00", 60, 0, 4.4),
+        Spot::fromTableRow("ATT010", "彩虹眷村", "1|0|1|0|0|0|0", "closed", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", 45, 0, 4.0),
+        Spot::fromTableRow("ATT011", "東海大學路思義教堂", "1|0|0|1|0|0|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 75, 0, 4.6),
+        Spot::fromTableRow("ATT012", "霧峰林家宮保第園區", "1|0|1|0|0|0|0", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", 90, 250, 4.5),
+        Spot::fromTableRow("ATT013", "一中街商圈", "0|1|0|0|1|0|0", "11:00-23:00", "11:00-23:00", "11:00-23:00", "11:00-23:00", "11:00-23:30", "11:00-23:30", "11:00-23:00", 120, 0, 4.4),
+        Spot::fromTableRow("ATT014", "臺中公園", "0|0|0|1|0|1|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 60, 0, 4.2),
+        Spot::fromTableRow("ATT015", "大坑九號步道", "0|1|0|1|0|1|0", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 120, 0, 4.5),
+        Spot::fromTableRow("ATT016", "臺中文學館", "1|0|1|0|0|0|1", "closed", "10:00-17:00", "10:00-17:00", "10:00-17:00", "10:00-17:00", "10:00-17:00", "10:00-17:00", 60, 0, 4.4),
+        Spot::fromTableRow("ATT017", "帝國製糖廠臺中營業所", "1|0|1|1|0|0|1", "closed", "10:00-18:00", "10:00-18:00", "10:00-18:00", "10:00-18:00", "10:00-18:00", "10:00-18:00", 90, 0, 4.3),
+        Spot::fromTableRow("ATT018", "臺中驛鐵道文化園區", "1|1|1|0|1|0|0", "10:30-19:30", "10:30-19:30", "10:30-19:30", "10:30-19:30", "10:30-19:30", "10:30-19:30", "10:30-19:30", 60, 0, 4.3),
+        Spot::fromTableRow("ATT019", "綠川水岸景觀步道", "1|0|0|1|0|0|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 45, 0, 4.3),
+        Spot::fromTableRow("ATT020", "柳川水岸景觀步道", "1|0|0|1|0|0|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 45, 0, 4.3),
+        Spot::fromTableRow("ATT021", "臺中市役所", "1|1|1|0|0|0|1", "closed", "11:00-19:00", "11:00-19:00", "11:00-19:00", "11:00-19:00", "11:00-19:00", "11:00-19:00", 60, 0, 4.3),
+        Spot::fromTableRow("ATT022", "臺中刑務所演武場", "1|0|1|0|0|0|1", "09:00-17:00", "09:00-18:00", "09:00-18:00", "09:00-18:00", "09:00-18:00", "09:00-18:00", "09:00-18:00", 60, 0, 4.2),
+        Spot::fromTableRow("ATT023", "草悟道", "1|1|1|1|1|0|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 90, 0, 4.5),
+        Spot::fromTableRow("ATT024", "PARK2草悟廣場", "1|1|1|0|1|0|1", "10:00-22:00", "10:00-22:00", "10:00-22:00", "10:00-22:00", "10:00-22:00", "10:00-22:00", "10:00-22:00", 90, 0, 4.4),
+        Spot::fromTableRow("ATT025", "忠信市場", "0|1|1|0|0|0|1", "closed", "closed", "closed", "closed", "14:00-20:00", "14:00-20:00", "14:00-20:00", 45, 0, 4.1),
+        Spot::fromTableRow("ATT026", "臺灣府儒考棚", "1|1|1|0|0|0|1", "closed", "closed", "10:00-18:00", "10:00-18:00", "10:00-18:00", "10:00-18:00", "10:00-18:00", 60, 0, 4.4),
+        Spot::fromTableRow("ATT027", "臺中第二市場", "0|1|0|0|1|0|0", "closed", "07:00-15:00", "07:00-15:00", "07:00-15:00", "07:00-15:00", "07:00-15:00", "07:00-15:00", 60, 0, 4.2),
+        Spot::fromTableRow("ATT028", "中華路夜市", "0|1|0|0|1|0|0", "17:00-01:00", "17:00-01:00", "17:00-01:00", "17:00-01:00", "17:00-01:00", "17:00-01:00", "17:00-01:00", 90, 0, 4.1),
+        Spot::fromTableRow("ATT029", "忠孝路觀光夜市", "0|1|0|0|1|0|0", "16:00-24:00", "16:00-24:00", "16:00-24:00", "16:00-24:00", "16:00-24:00", "16:00-24:00", "16:00-24:00", 90, 0, 4.3),
+        Spot::fromTableRow("ATT030", "旱溪夜市", "0|1|0|0|1|0|0", "closed", "17:00-01:00", "closed", "17:00-01:00", "17:00-01:00", "17:00-01:00", "closed", 90, 0, 4.4),
+        Spot::fromTableRow("ATT031", "樂成宮", "1|0|1|0|0|0|1", "06:30-22:00", "06:30-22:00", "06:30-22:00", "06:30-22:00", "06:30-22:00", "06:30-22:00", "06:30-22:00", 60, 0, 4.7),
+        Spot::fromTableRow("ATT032", "臺中民俗公園", "1|0|1|0|0|0|1", "closed", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", 60, 0, 4.2),
+        Spot::fromTableRow("ATT034", "大坑四號步道", "0|0|0|1|0|1|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 180, 0, 4.6),
+        Spot::fromTableRow("ATT035", "新都生態公園", "0|0|0|1|0|1|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 60, 0, 4.3),
+        Spot::fromTableRow("ATT036", "一德洋樓", "1|1|1|0|0|0|1", "09:00-18:00", "09:00-18:00", "09:00-18:00", "09:00-18:00", "09:00-18:00", "09:00-18:00", "09:00-18:00", 60, 0, 4.3),
+        Spot::fromTableRow("ATT037", "臺中中央公園", "1|0|0|1|0|1|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 120, 0, 4.5),
+        Spot::fromTableRow("ATT038", "逢甲文華道商圈", "0|1|0|0|1|0|0", "12:00-23:00", "12:00-23:00", "12:00-23:00", "12:00-23:00", "12:00-23:00", "12:00-23:00", "12:00-23:00", 90, 0, 4.3),
+        Spot::fromTableRow("ATT039", "臺中大遠百", "0|1|0|0|1|0|1", "11:00-22:00", "11:00-22:00", "11:00-22:00", "11:00-22:00", "11:00-22:00", "10:30-22:00", "10:30-22:00", 150, 0, 4.4),
+        Spot::fromTableRow("ATT040", "新光三越臺中中港店", "0|1|0|0|1|0|1", "11:00-22:00", "11:00-22:00", "11:00-22:00", "11:00-22:00", "11:00-22:00", "10:30-22:00", "10:30-22:00", 150, 0, 4.4),
+        Spot::fromTableRow("ATT041", "臺中世貿中心", "1|0|1|0|1|0|0", "08:30-17:30", "08:30-17:30", "08:30-17:30", "08:30-17:30", "08:30-17:30", "08:30-17:30", "08:30-17:30", 90, 0, 4.0),
+        Spot::fromTableRow("ATT042", "望高寮夜景公園", "0|0|0|1|0|0|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 60, 0, 4.5),
+        Spot::fromTableRow("ATT043", "文心森林公園", "1|0|0|1|0|1|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 90, 0, 4.5),
+        Spot::fromTableRow("ATT044", "豐樂雕塑公園", "1|0|0|1|0|1|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 75, 0, 4.4),
+        Spot::fromTableRow("ATT045", "萬和宮", "1|0|1|0|0|0|1", "06:00-22:00", "06:00-22:00", "06:00-22:00", "06:00-22:00", "06:00-22:00", "06:00-22:00", "06:00-22:00", 45, 0, 4.6),
+        Spot::fromTableRow("ATT046", "筏子溪門戶迎賓水岸廊道", "1|0|0|1|0|1|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 45, 0, 4.1),
+        Spot::fromTableRow("ATT047", "國立公共資訊圖書館", "1|0|1|0|0|0|1", "closed", "09:00-21:00", "09:00-21:00", "09:00-21:00", "09:00-21:00", "09:00-21:00", "09:00-17:00", 90, 0, 4.7),
+        Spot::fromTableRow("ATT048", "臺中文化創意產業園區", "1|0|1|0|0|0|1", "06:00-22:00", "06:00-22:00", "06:00-22:00", "06:00-22:00", "06:00-22:00", "06:00-22:00", "06:00-22:00", 90, 0, 4.4),
+        Spot::fromTableRow("ATT049", "寶覺禪寺", "1|0|1|0|0|0|1", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", 45, 0, 4.2),
+        Spot::fromTableRow("ATT050", "臺中市孔廟", "1|0|1|0|0|0|1", "closed", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", 60, 0, 4.4),
+        Spot::fromTableRow("ATT051", "臺中市眷村文物館", "1|1|1|0|0|0|1", "closed", "10:00-17:00", "10:00-17:00", "10:00-17:00", "10:00-17:00", "10:00-17:00", "10:00-17:00", 60, 0, 4.3),
+        Spot::fromTableRow("ATT052", "后豐鐵馬道", "0|0|0|1|0|1|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 150, 0, 4.6),
+        Spot::fromTableRow("ATT053", "東豐自行車綠廊", "0|0|0|1|0|1|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 180, 0, 4.6),
+        Spot::fromTableRow("ATT054", "廟東夜市", "0|1|0|0|1|0|0", "10:00-23:00", "10:00-23:00", "10:00-23:00", "10:00-23:00", "10:00-23:00", "10:00-23:00", "10:00-23:00", 75, 0, 4.2),
+        Spot::fromTableRow("ATT057", "后里馬場", "1|0|1|1|0|1|1", "closed", "10:00-17:00", "10:00-17:00", "10:00-17:00", "10:00-17:00", "10:00-17:00", "10:00-17:00", 120, 150, 4.1),
+        Spot::fromTableRow("ATT062", "潭雅神綠園道", "0|0|0|1|0|1|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 150, 0, 4.5),
+        Spot::fromTableRow("ATT063", "摘星山莊", "1|0|1|0|0|0|1", "closed", "closed", "09:00-18:00", "09:00-18:00", "09:00-18:00", "09:00-18:00", "09:00-18:00", 75, 100, 4.2),
+        Spot::fromTableRow("ATT064", "寶熊漁樂碼頭", "1|1|1|0|1|0|0", "closed", "closed", "10:00-17:30", "10:00-17:30", "10:00-17:30", "10:00-17:30", "10:00-17:30", 120, 200, 4.5),
+        Spot::fromTableRow("ATT065", "趙家窯", "1|0|1|0|0|0|1", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", 60, 0, 4.4),
+        Spot::fromTableRow("ATT066", "石岡水壩", "0|0|0|1|0|1|1", "06:00-18:00", "06:00-18:00", "06:00-18:00", "06:00-18:00", "06:00-18:00", "06:00-18:00", "06:00-18:00", 60, 0, 4.2),
+        Spot::fromTableRow("ATT067", "土牛客家文化館", "1|0|1|0|0|0|1", "closed", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", 60, 0, 4.2),
+        Spot::fromTableRow("ATT071", "新社莊園古堡", "1|1|0|1|0|0|1", "09:00-18:00", "09:00-18:00", "09:00-18:00", "09:00-18:00", "09:00-18:00", "08:00-18:00", "08:00-18:00", 150, 350, 4.1),
+        Spot::fromTableRow("ATT080", "鰲峰山運動公園", "0|0|0|1|0|1|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 120, 0, 4.5),
+        Spot::fromTableRow("ATT081", "鰲峰山觀景平台", "0|0|0|1|0|0|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 60, 0, 4.6),
+        Spot::fromTableRow("ATT082", "清水眷村文化園區", "1|0|1|0|0|0|1", "closed", "09:30-17:30", "09:30-17:30", "09:30-17:30", "09:30-17:30", "09:30-17:30", "09:30-17:30", 60, 0, 4.3),
+        Spot::fromTableRow("ATT083", "臺中市港區藝術中心", "1|0|1|0|0|0|1", "closed", "09:00-17:30", "09:00-17:30", "09:00-17:30", "09:00-17:30", "09:00-17:30", "09:00-17:30", 90, 0, 4.4),
+        Spot::fromTableRow("ATT084", "牛罵頭遺址文化園區", "1|0|1|1|0|0|1", "closed", "09:00-17:30", "09:00-17:30", "09:00-17:30", "09:00-17:30", "09:00-17:30", "09:00-17:30", 60, 0, 4.2),
+        Spot::fromTableRow("ATT085", "梧棲觀光漁港", "0|1|0|1|1|0|0", "09:00-19:00", "09:00-19:00", "09:00-19:00", "09:00-19:00", "09:00-19:00", "09:00-19:00", "09:00-19:00", 90, 0, 4.0),
+        Spot::fromTableRow("ATT086", "MITSUI OUTLET PARK 台中港", "0|1|0|1|1|0|1", "11:00-21:30", "11:00-21:30", "11:00-21:30", "11:00-21:30", "11:00-21:30", "10:30-21:30", "10:30-21:30", 180, 0, 4.3),
+        Spot::fromTableRow("ATT087", "梧棲文化出張所", "1|1|1|0|0|0|1", "10:00-18:00", "10:00-18:00", "10:00-18:00", "10:00-18:00", "10:00-18:00", "10:00-18:00", "10:00-18:00", 60, 0, 4.4),
+        Spot::fromTableRow("ATT088", "沙鹿美仁里彩繪村", "1|0|1|0|0|0|0", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 45, 0, 4.1),
+        Spot::fromTableRow("ATT093", "亞洲大學現代美術館", "1|0|1|0|0|0|1", "closed", "09:30-17:00", "09:30-17:00", "09:30-17:00", "09:30-17:00", "09:30-17:00", "09:30-17:00", 90, 250, 4.4),
+        Spot::fromTableRow("ATT094", "921地震教育園區", "1|0|1|0|0|0|0", "closed", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", 120, 50, 4.6),
+        Spot::fromTableRow("ATT096", "霧峰農會酒莊", "0|1|1|0|1|0|1", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:00", "09:00-17:30", "09:00-17:30", 60, 0, 4.2),
+        Spot::fromTableRow("ATT097", "水頭河畔公園", "0|0|0|1|0|1|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 45, 0, 4.2),
+        Spot::fromTableRow("ATT098", "聚奎居", "1|0|1|0|0|0|1", "10:30-17:00", "closed", "closed", "10:30-17:00", "10:30-17:00", "10:00-18:00", "10:00-18:00", 60, 100, 4.3),
+        Spot::fromTableRow("ATT099", "萬里長城登山步道", "0|0|0|1|0|1|1", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", "00:00-24:00", 120, 0, 4.4),
+        Spot::fromTableRow("ATT100", "東海藝術街商圈", "1|1|1|0|1|0|1", "11:00-21:00", "11:00-21:00", "11:00-21:00", "11:00-21:00", "11:00-21:00", "11:00-21:00", "11:00-21:00", 90, 0, 4.2)
+    };
+}
+
+const Spot* findSpot(const vector<Spot>& spots, const string& query) {
+    string q = trim(query);
+    if (q.empty()) return nullptr;
+    string uq = toUpper(q);
+    for (const auto& s : spots) if (s.id == uq) return &s;
+    if (isAllDigits(q)) {
+        int num = stoi(q);
+        char buf[16];
+        snprintf(buf, sizeof(buf), "ATT%03d", num);
+        for (const auto& s : spots) if (s.id == buf) return &s;
+    }
+    for (const auto& s : spots) if (s.name == q) return &s;
+    for (const auto& s : spots) if (s.name.find(q) != string::npos) return &s;
+    return nullptr;
+}
+
+bool parseDate(const string& raw, string& outDate, int& outDow) {
+    string s = trim(raw);
+    if (s.size() == 1 && isAllDigits(s)) {
+        int d = s[0] - '0';
+        if (d <= 6) { outDow = d; outDate = "指定" + dayName(d); return true; }
+        return false;
+    }
+    int y = 0, m = 0, d = 0;
+    char s1 = 0, s2 = 0;
+    string extra;
+    stringstream ss(s);
+    if (!(ss >> y >> s1 >> m >> s2 >> d) || (ss >> extra)) return false;
+    if ((s1 != '-' && s1 != '/') || (s2 != '-' && s2 != '/')) return false;
+    static const int mdays[] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int maxD = (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) ? 29 : ((m >= 1 && m <= 12) ? mdays[m] : 0);
+    if (y < 1900 || d < 1 || d > maxD) return false;
+
+    static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    int ya = (m < 3) ? y - 1 : y;
+    outDow = (ya + ya / 4 - ya / 100 + ya / 400 + t[m - 1] + d) % 7;
+    ostringstream oss;
+    oss << setw(4) << setfill('0') << y << "-" << setw(2) << setfill('0') << m << "-" << setw(2) << setfill('0') << d;
+    outDate = oss.str();
+    return true;
+}
+
+// ---------------- 互動輸入流程 ----------------
+string promptPlace(const vector<CommonPlace>& places, const string& title, bool required) {
+    while (true) {
+        cout << "\n[" << title << "] 常用地點：\n";
+        for (const auto& p : places) cout << "  " << p.id << ". " << p.name << "（" << p.area << "）\n";
+        cout << (required ? "請輸入編號或名稱（必填）：" : "請輸入編號、名稱，或按 Enter（結束在最後一站）：");
+        string line; getline(cin, line); line = trim(line);
+        if (line.empty()) {
+            if (!required) return "";
+            cout << "此欄位為必填。\n";
+            continue;
+        }
+        int idx = -1;
+        if (isAllDigits(line)) {
+            if (tryParseInt(line, idx)) {
+                for (const auto& p : places) if (p.id == idx) return p.name;
+            }
+            cout << "查無此編號，請重新輸入。\n";
+            continue;
+        }
+        return line;
+    }
+}
+
+void setupPlanner(PlannerState& st, const vector<CommonPlace>& places) {
+    static const set<string> valid16 = {
+        "INTJ", "INTP", "ENTJ", "ENTP", "INFJ", "INFP", "ENFJ", "ENFP",
+        "ISTJ", "ISFJ", "ESTJ", "ESFJ", "ISTP", "ISFP", "ESTP", "ESFP"
+    };
+
+    cout << "\n================ 1. 16 人格與基本資訊 ================\n";
+    while (true) {
+        cout << "主要 MBTI（如 INTJ、ESFP）：";
+        string c; getline(cin, c); c = toUpper(trim(c));
+        if (valid16.count(c)) { st.primaryMbti = c; break; }
+        cout << "無效的 MBTI。\n";
+    }
+    cout << "同行者 MBTI（單人請按 Enter）：";
+    string sec; getline(cin, sec); sec = toUpper(trim(sec));
+    st.secondaryMbti = valid16.count(sec) ? sec : "";
+
+    st.originName = promptPlace(places, "起點", true);
+
+    while (true) {
+        cout << "旅遊日期（YYYY-MM-DD 或 0=日..6=六）：";
+        string d; getline(cin, d);
+        if (parseDate(d, st.tripDate, st.dayOfWeek)) {
+            st.isWeekend = (st.dayOfWeek == 0 || st.dayOfWeek == 6);
+            break;
+        }
+        cout << "日期格式無效。\n";
+    }
+
+    while (true) {
+        cout << "出發與結束時間（如 09:00 21:00）：";
+        string t; getline(cin, t);
+        stringstream ss(t);
+        string s1, s2, ex;
+        if ((ss >> s1 >> s2) && !(ss >> ex)) {
+            int m1 = TimeWindow::parseHHMM(s1), m2 = TimeWindow::parseHHMM(s2);
+            if (m1 >= 0 && m2 > m1) { st.available = {m1, m2}; break; }
+        }
+        cout << "時間格式錯誤。\n";
+    }
+
+    cout << "\n================ 2. 興趣與選填條件 ================\n";
+    st.interests = InterestInput();
+    for (int i = 1; i <= 7; ++i)
+        cout << "  " << i << ". " << InterestInput::getCategoryName(static_cast<InterestCategory>(i)) << "\n";
+    cout << "勾選編號（空白分隔，Enter=全選同等權重）：";
+    string line; getline(cin, line);
+    for (char& c : line) if (c == ',') c = ' ';
+    stringstream iss(line);
+    string tok;
+    while (iss >> tok) {
+        int idx = -1;
+        if (tryParseInt(tok, idx) && idx >= 1 && idx <= 7) {
+            st.interests.items[static_cast<InterestCategory>(idx)].first = true;
+            st.interests.hasAnySelected = true;
+        }
+    }
+    if (st.interests.hasAnySelected) {
+        for (int i = 1; i <= 7; ++i) {
+            auto cat = static_cast<InterestCategory>(i);
+            if (!st.interests.items[cat].first) continue;
+            cout << "  [" << InterestInput::getCategoryName(cat) << "] 強度 (1-3, 預設2)：";
+            string v; getline(cin, v);
+            int iv = -1;
+            if (tryParseInt(v, iv) && iv >= 1 && iv <= 3) st.interests.items[cat].second = iv;
+        }
+    }
+
+    st.destinationName = promptPlace(places, "終點", false);
+
+    cout << "預算上限（元，Enter=不限）：";
+    string bStr; getline(cin, bStr);
+    int bVal = -1;
+    st.hasBudgetLimit = (!trim(bStr).empty() && tryParseInt(bStr, bVal) && bVal >= 0);
+    st.budgetTwd = st.hasBudgetLimit ? bVal : 0;
+
+    cout << "交通工具（1=捷運 2=公車 3=台鐵 4=YouBike，Enter=全選）：";
+    string trLine; getline(cin, trLine);
+    if (trim(trLine).empty()) {
+        st.allowMrt = st.allowBus = st.allowTrain = st.allowYouBike = true;
+    } else {
+        st.allowMrt = st.allowBus = st.allowTrain = st.allowYouBike = false;
+        for (char& c : trLine) if (c == ',') c = ' ';
+        stringstream tss(trLine);
+        while (tss >> tok) {
+            int tid = -1;
+            if (tryParseInt(tok, tid)) {
+                if (tid == 1) st.allowMrt = true;
+                else if (tid == 2) st.allowBus = true;
+                else if (tid == 3) st.allowTrain = true;
+                else if (tid == 4) st.allowYouBike = true;
+            }
+        }
+    }
+
+    cout << "\n================ 3. 微調設定 ================\n";
+    cout << "步調（1=悠閒 2=普通[預設] 3=緊湊）：";
+    string pStr; getline(cin, pStr);
+    st.pace = (trim(pStr) == "1") ? PaceMode::Relaxed : (trim(pStr) == "3" ? PaceMode::Compact : PaceMode::Normal);
+
+    cout << "用餐時段（Enter=預設 11:30-13:30 / 17:30-19:30，off=關閉，或輸入兩組區間）：";
+    string mStr; getline(cin, mStr); mStr = trim(mStr);
+    st.enableMeals = true; st.lunch = {690, 810}; st.dinner = {1050, 1170};
+    if (toLower(mStr) == "off") {
+        st.enableMeals = false;
+    } else if (!mStr.empty()) {
+        stringstream mss(mStr);
+        string r1, r2; mss >> r1 >> r2;
+        TimeWindow w1, w2;
+        if (TimeWindow::parseRange(r1, w1) && TimeWindow::parseRange(r2, w2)) {
+            st.lunch = w1; st.dinner = w2;
+        }
+    }
+
+    cout << "路線偏好（1=最快[預設] 2=較少轉乘 3=較少步行）：";
+    string rStr; getline(cin, rStr);
+    st.routePref = (trim(rStr) == "2") ? RoutePreference::FewerTransfers : (trim(rStr) == "3" ? RoutePreference::LessWalking : RoutePreference::Fastest);
+}
+
+void printStatus(const vector<Spot>& spots, const PlannerState& st) {
+    int totalStay = 0, totalTicket = 0;
+    for (const string& id : st.mustGoIds) {
+        if (const Spot* s = findSpot(spots, id)) {
+            totalStay += s->adjustedStay(st.pace);
+            totalTicket += s->ticketPrice;
+        }
+    }
+
+    cout << "\n==================== 第 " << st.currentRound << " 輪狀態 ====================\n";
+    cout << "人格：" << st.primaryMbti << (st.secondaryMbti.empty() ? "" : "+" + st.secondaryMbti)
+         << " | 日期：" << st.tripDate << "（" << dayName(st.dayOfWeek) << "）"
+         << " | 時段：" << st.available.toString() << "\n";
+    cout << "起迄：" << st.originName << " -> " << (st.destinationName.empty() ? "最後一站" : st.destinationName)
+         << " | 預算：" << (st.hasBudgetLimit ? "NT$" + to_string(st.budgetTwd) : "不限")
+         << "（已選門票累計 NT$" << totalTicket << "）\n";
+    cout << "微調：步調=" << st.paceText() << " | 路線=" << st.routeText()
+         << " | 用餐=" << (st.enableMeals ? (st.lunch.toString() + " & " + st.dinner.toString()) : "關閉") << "\n";
+    cout << "[時間條] 已選 " << formatDuration(totalStay) << " / 可用 " << formatDuration(st.available.duration())
+         << "（本輪新增 " << st.roundAddedCount << "/8）\n";
+
+    cout << "\n【清單 1：一定要去（" << st.mustGoIds.size() << "）】\n";
+    if (st.mustGoIds.empty()) cout << "  （空白）\n";
+    for (size_t i = 0; i < st.mustGoIds.size(); ++i) {
+        if (const Spot* s = findSpot(spots, st.mustGoIds[i]))
+            cout << "  " << i + 1 << ". [" << s->id << "] " << s->name
+                 << "（停留 " << s->adjustedStay(st.pace) << "分"
+                 << (s->ticketPrice > 0 ? ", 門票 NT$" + to_string(s->ticketPrice) : ", 免費") << "）\n";
+    }
+
+    cout << "\n【清單 2：推薦 / 可選（共 " << st.optionalIds.size() << " 筆，支援輸入如 ATT001、1 或名稱）】\n";
+    for (const string& id : st.optionalIds) {
+        const Spot* s = findSpot(spots, id);
+        if (!s) continue;
+        string conflict = s->checkConflict(st.dayOfWeek, st.available, st.pace);
+        if (!conflict.empty()) {
+            cout << "  [不可選] " << s->id << " " << s->name << " -> " << conflict << "\n";
+        } else {
+            cout << "  [可選] " << s->id << " " << s->name
+                 << " | 分數:" << fixed << setprecision(1) << s->calcScore(st.primaryMbti, st.secondaryMbti, st.interests)
+                 << " | 停留:" << s->adjustedStay(st.pace) << "分"
+                 << " | 營業:" << s->dailyHours[st.dayOfWeek].toString()
+                 << (s->ticketPrice > 0 ? " | 票價:NT$" + to_string(s->ticketPrice) : " | 免費") << "\n";
+        }
+    }
+
+    cout << "\n【已刪除（" << st.deletedIds.size() << "）】";
+    if (st.deletedIds.empty()) cout << " 無\n";
+    else {
+        cout << "\n";
+        for (const string& id : st.deletedIds)
+            if (const Spot* s = findSpot(spots, id)) cout << "  - " << s->id << " " << s->name << "\n";
+    }
+}
+
+int main() {
+
+    auto places = getCommonPlaces();
+    auto spots = getDefaultSpots();
+    PlannerState state;
+    vector<PlannerState> history;
+
+    setupPlanner(state, places);
+    state.refreshOptional(spots);
+
+    while (true) {
+        printStatus(spots, state);
+        cout << "\n指令 (add / remove / restore / next / undo / reinput / done)：";
+        string line;
+        if (!getline(cin, line)) break;
+        stringstream ss(trim(line));
+        string cmd, arg;
+        ss >> cmd;
+        getline(ss, arg);
+        cmd = toLower(cmd);
+        arg = trim(arg);
+
+        if (cmd == "done" || cmd == "exit") break;
+        if (cmd == "reinput") {
+            history.push_back(state);
+            setupPlanner(state, places);
+            state.revalidateMustGo(spots);
+            state.refreshOptional(spots);
+        } else if (cmd == "undo") {
+            if (!history.empty()) { state = history.back(); history.pop_back(); cout << "[已還原]\n"; }
+            else cout << "[提示] 無上一步快照。\n";
+        } else if (cmd == "next") {
+            history.push_back(state);
+            state.currentRound++;
+            state.roundAddedCount = 0;
+            state.refreshOptional(spots);
+        } else if (cmd == "add" || cmd == "remove" || cmd == "restore") {
+            const Spot* s = findSpot(spots, arg);
+            if (!s) { cout << "[錯誤] 找不到景點「" << arg << "」。\n"; continue; }
+
+            if (cmd == "add") {
+                if (state.roundAddedCount >= 8) { cout << "[攔截] 本輪新增已達上限 8 個。\n"; continue; }
+                string err = s->checkConflict(state.dayOfWeek, state.available, state.pace);
+                if (!err.empty()) { cout << "[先擋攔截] " << err << "\n"; continue; }
+                if (find(state.mustGoIds.begin(), state.mustGoIds.end(), s->id) != state.mustGoIds.end()) {
+                    cout << "[提示] 已在清單中。\n"; continue;
+                }
+                history.push_back(state);
+                state.mustGoIds.push_back(s->id);
+                state.deletedIds.erase(remove(state.deletedIds.begin(), state.deletedIds.end(), s->id), state.deletedIds.end());
+                state.roundAddedCount++;
+            } else if (cmd == "remove") {
+                auto mIt = find(state.mustGoIds.begin(), state.mustGoIds.end(), s->id);
+                auto oIt = find(state.optionalIds.begin(), state.optionalIds.end(), s->id);
+                if (mIt == state.mustGoIds.end() && oIt == state.optionalIds.end()) {
+                    cout << "[提示] 不在可移除清單中。\n"; continue;
+                }
+                history.push_back(state);
+                if (mIt != state.mustGoIds.end()) {
+                    state.mustGoIds.erase(mIt);
+                    if (state.roundAddedCount > 0) state.roundAddedCount--;
+                }
+                if (find(state.deletedIds.begin(), state.deletedIds.end(), s->id) == state.deletedIds.end())
+                    state.deletedIds.push_back(s->id);
+            } else if (cmd == "restore") {
+                auto dIt = find(state.deletedIds.begin(), state.deletedIds.end(), s->id);
+                if (dIt == state.deletedIds.end()) { cout << "[提示] 不在已刪除清單中。\n"; continue; }
+                history.push_back(state);
+                state.deletedIds.erase(dIt);
+            }
+            state.refreshOptional(spots);
+        } else if (!cmd.empty()) {
+            cout << "[未知指令]\n";
+        }
+    }
+
+    cout << "\n==================== 最終確認結果 ====================\n";
+    cout << "人格：" << state.primaryMbti << (state.secondaryMbti.empty() ? "" : "+" + state.secondaryMbti)
+         << " | 日期：" << state.tripDate << "（" << dayName(state.dayOfWeek) << "） " << state.available.toString() << "\n";
+    cout << "起迄：" << state.originName << " -> " << (state.destinationName.empty() ? "最後一站" : state.destinationName)
+         << " | 預算：" << (state.hasBudgetLimit ? "NT$" + to_string(state.budgetTwd) : "不限") << "\n";
+    int totalStay = 0, totalTicket = 0;
+    for (size_t i = 0; i < state.mustGoIds.size(); ++i) {
+        if (const Spot* s = findSpot(spots, state.mustGoIds[i])) {
+            int stay = s->adjustedStay(state.pace);
+            cout << "  " << i + 1 << ". [" << s->id << "] " << s->name
+                 << "（停留 " << stay << " 分鐘"
+                 << (s->ticketPrice > 0 ? ", 門票 NT$" + to_string(s->ticketPrice) : "") << "）\n";
+            totalStay += stay;
+            totalTicket += s->ticketPrice;
+        }
+    }
+    cout << "總建議停留時間：" << formatDuration(totalStay)
+         << " | 預估總門票費用：NT$" << totalTicket << "\n";
+    return 0;
+}
